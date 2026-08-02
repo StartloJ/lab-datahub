@@ -1,0 +1,18 @@
+# GCS Remote State Backend
+#
+# ACTIVATE AFTER FIRST `tofu apply`:
+#   1. Copy this file to backend.tf  (cp backend.tf.example backend.tf)
+#   2. Replace <GCS_BUCKET_NAME> with the value from: tofu output state_bucket_name
+#   3. Run: tofu init -migrate-state
+#      This moves local terraform.tfstate into the GCS bucket.
+#   4. Confirm: tofu state list  (reads from GCS)
+#   5. Delete local state: rm terraform.tfstate terraform.tfstate.backup
+#
+# backend.tf is listed in .gitignore — it is safe to create locally.
+
+terraform {
+  backend "gcs" {
+    bucket = "<GCS_BUCKET_NAME>"
+    prefix = "tofu/state"
+  }
+}

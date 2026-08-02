@@ -1,0 +1,304 @@
+# DataHub full stack + Cloudflare Tunnel — targeting DataHub v1.6.0+
+# All DataHub service versions are controlled by DATAHUB_VERSION in .env
+# Update: edit .env DATAHUB_VERSION, then run: docker compose pull && docker compose up -d
+#
+# v1.6.0 changes vs prior versions:
+#   - Image namespace: linkedin/ → acryldata/
+#   - Removed: mysql-setup, elasticsearch-setup, datahub-mae-consumer, datahub-mce-consumer
+#     (MAE/MCE consumers are embedded in GMS; DB/ES setup is done by datahub-upgrade)
+#   - Added: datahub-actions
+#   - Renamed: datahub-frontend → datahub-frontend-react
+#   - Confluent Platform: 7.4.0 → 7.9.2
+
+services:
+
+  # ── Infrastructure: Zookeeper ──────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.9.2
+    hostname: zookeeper
+    container_name: zookeeper
+    restart: always
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports: []
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep imok"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Infrastructure: Kafka Broker ───────────────────────────────────────────
+  broker:
+    image: confluentinc/cp-kafka:7.9.2
+    hostname: broker
+    container_name: broker
+    restart: always
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+      KAFKA_MESSAGE_MAX_BYTES: 5242880
+    ports: []
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z broker 9092"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── Infrastructure: Schema Registry ───────────────────────────────────────
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.9.2
+    hostname: schema-registry
+    container_name: schema-registry
+    restart: always
+    depends_on:
+      broker:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: "broker:29092"
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    ports: []
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:8081/subjects"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Init Job: Kafka Topics ─────────────────────────────────────────────────
+  kafka-setup:
+    image: acryldata/datahub-kafka-setup:${DATAHUB_VERSION}
+    hostname: kafka-setup
+    container_name: kafka-setup
+    restart: on-failure
+    depends_on:
+      broker:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+    environment:
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_BOOTSTRAP_SERVER: "broker:29092"
+
+  # ── Infrastructure: MySQL ──────────────────────────────────────────────────
+  mysql:
+    image: mysql:8.2
+    hostname: mysql
+    container_name: mysql
+    restart: always
+    env_file: .env
+    environment:
+      MYSQL_DATABASE: datahub
+      MYSQL_USER: datahub
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    ports: []
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_bin --default-authentication-plugin=mysql_native_password
+
+  # ── Infrastructure: Elasticsearch ─────────────────────────────────────────
+  elasticsearch:
+    image: elasticsearch:7.10.1
+    hostname: elasticsearch
+    container_name: elasticsearch
+    restart: always
+    environment:
+      discovery.type: single-node
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ports: []
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  # ── Init Job: DB + ES Setup + Schema Migrations ────────────────────────────
+  # Replaces separate mysql-setup and elasticsearch-setup from older versions.
+  datahub-upgrade:
+    image: acryldata/datahub-upgrade:${DATAHUB_VERSION}
+    hostname: datahub-upgrade
+    container_name: datahub-upgrade
+    restart: on-failure
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      kafka-setup:
+        condition: service_completed_successfully
+      mysql:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATAHUB_SQL_SETUP_ENABLED: "true"
+      EBEAN_DATASOURCE_HOST: mysql:3306
+      EBEAN_DATASOURCE_DRIVER: com.mysql.jdbc.Driver
+      EBEAN_DATASOURCE_URL: "jdbc:mysql://mysql:3306/datahub?verifyServerCertificate=false&useSSL=true&useUnicode=yes&characterEncoding=UTF-8"
+      EBEAN_DATASOURCE_USERNAME: datahub
+      EBEAN_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD}
+      KAFKA_BOOTSTRAP_SERVER: broker:29092
+      KAFKA_SCHEMAREGISTRY_URL: http://schema-registry:8081
+      ELASTICSEARCH_HOST: elasticsearch
+      ELASTICSEARCH_PORT: 9200
+      ELASTICSEARCH_INDEX_BUILDER_MAPPINGS_REINDEX: "true"
+      ELASTICSEARCH_INDEX_BUILDER_SETTINGS_REINDEX: "true"
+      ELASTICSEARCH_BUILD_INDICES_CLONE_INDICES: "false"
+      GRAPH_SERVICE_IMPL: elasticsearch
+      ENTITY_REGISTRY_CONFIG_PATH: /datahub/datahub-gms/resources/entity-registry.yml
+      BACKFILL_BROWSE_PATHS_V2: "true"
+      REPROCESS_DEFAULT_BROWSE_PATHS_V2: "false"
+    command: ["-u", "SystemUpdate"]
+    labels:
+      datahub_setup_job: "true"
+
+  # ── DataHub GMS (Metadata Service) ────────────────────────────────────────
+  # MAE/MCE consumers are now embedded (MAE_CONSUMER_ENABLED, MCE_CONSUMER_ENABLED).
+  datahub-gms:
+    image: acryldata/datahub-gms:${DATAHUB_VERSION}
+    hostname: datahub-gms
+    container_name: datahub-gms
+    restart: always
+    depends_on:
+      datahub-upgrade:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      DATAHUB_SERVER_TYPE: quickstart
+      DATAHUB_TELEMETRY_ENABLED: "false"
+      ENTITY_REGISTRY_CONFIG_PATH: /datahub/datahub-gms/resources/entity-registry.yml
+      EBEAN_DATASOURCE_HOST: mysql:3306
+      EBEAN_DATASOURCE_DRIVER: com.mysql.jdbc.Driver
+      EBEAN_DATASOURCE_URL: "jdbc:mysql://mysql:3306/datahub?verifyServerCertificate=false&useSSL=true&useUnicode=yes&characterEncoding=UTF-8"
+      EBEAN_DATASOURCE_USERNAME: datahub
+      EBEAN_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD}
+      ELASTICSEARCH_HOST: elasticsearch
+      ELASTICSEARCH_PORT: 9200
+      ELASTICSEARCH_INDEX_BUILDER_MAPPINGS_REINDEX: "true"
+      ELASTICSEARCH_INDEX_BUILDER_SETTINGS_REINDEX: "true"
+      ES_BULK_REFRESH_POLICY: NONE
+      GRAPH_SERVICE_IMPL: elasticsearch
+      GRAPH_SERVICE_DIFF_MODE_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVER: broker:29092
+      KAFKA_SCHEMAREGISTRY_URL: http://schema-registry:8081
+      MAE_CONSUMER_ENABLED: "true"
+      MCE_CONSUMER_ENABLED: "true"
+      PE_CONSUMER_ENABLED: "true"
+      ENTITY_SERVICE_ENABLE_RETENTION: "true"
+      METADATA_SERVICE_AUTH_ENABLED: "false"
+      UI_INGESTION_ENABLED: "true"
+      THEME_V2_DEFAULT: "true"
+      JAVA_OPTS: "-Xms1g -Xmx1g"
+    ports: []
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS --fail http://datahub-gms:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  # ── DataHub Frontend ───────────────────────────────────────────────────────
+  # NOTE: service renamed from datahub-frontend → datahub-frontend-react in v1.6.0.
+  # Update your Cloudflare Tunnel public hostname target to: http://datahub-frontend-react:9002
+  datahub-frontend-react:
+    image: acryldata/datahub-frontend-react:${DATAHUB_VERSION}
+    hostname: datahub-frontend-react
+    container_name: datahub-frontend-react
+    restart: always
+    depends_on:
+      datahub-gms:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATAHUB_GMS_HOST: datahub-gms
+      DATAHUB_GMS_PORT: 8080
+      DATAHUB_SECRET: ${DATAHUB_SECRET}
+      DATAHUB_APP_VERSION: ${DATAHUB_VERSION}
+      DATAHUB_PLAY_MEM_BUFFER_SIZE: 10MB
+      DATAHUB_TRACKING_TOPIC: DataHubUsageEvent_v1
+      ELASTIC_CLIENT_HOST: elasticsearch
+      ELASTIC_CLIENT_PORT: 9200
+      KAFKA_BOOTSTRAP_SERVER: broker:29092
+      JAVA_OPTS: "-Xms512m -Xmx512m -Dpidfile.path=/dev/null"
+    ports: []
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:9002 | grep -q 200"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── DataHub Actions ────────────────────────────────────────────────────────
+  # New in v1.6.0: async action processing (subscriptions, notifications, etc.)
+  datahub-actions:
+    image: acryldata/datahub-actions:${DATAHUB_VERSION}-slim
+    hostname: actions
+    container_name: datahub-actions
+    restart: always
+    depends_on:
+      datahub-gms:
+        condition: service_healthy
+    environment:
+      DATAHUB_GMS_HOST: datahub-gms
+      DATAHUB_GMS_PORT: 8080
+      DATAHUB_GMS_PROTOCOL: http
+      DATAHUB_SYSTEM_CLIENT_ID: __datahub_system
+      DATAHUB_SYSTEM_CLIENT_SECRET: JohnSnowKnowsNothing
+      KAFKA_BOOTSTRAP_SERVER: broker:29092
+      KAFKA_PROPERTIES_SECURITY_PROTOCOL: PLAINTEXT
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+
+  # ── Cloudflare Tunnel ──────────────────────────────────────────────────────
+  # Provides secure HTTPS access without opening inbound ports.
+  # Public traffic: internet → Cloudflare edge → tunnel → datahub-frontend-react:9002
+  # Cloudflare dashboard tunnel config: service = http://datahub-frontend-react:9002
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    hostname: cloudflared
+    container_name: cloudflared
+    restart: always
+    depends_on:
+      datahub-frontend-react:
+        condition: service_healthy
+    env_file: .env
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+
+volumes:
+  zookeeper-data:
+  zookeeper-log:
+  kafka-data:
+  mysql-data:
+  elasticsearch-data:

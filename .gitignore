@@ -1,0 +1,21 @@
+# Secrets — never commit these
+deploy/docker-compose/.env
+deploy/tofu/terraform.tfvars
+**/.env
+
+# OpenTofu / Terraform state and working dirs
+deploy/tofu/.terraform/
+deploy/tofu/.terraform.lock.hcl
+deploy/tofu/terraform.tfstate
+deploy/tofu/terraform.tfstate.backup
+deploy/tofu/backend.tf
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Editor artifacts
+.vscode/
+.idea/
+*.swp
+*.tmp
